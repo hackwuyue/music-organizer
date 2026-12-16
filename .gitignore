@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 本工具的典型输出，不应提交
+整理报告/
+音乐整理结果/
+*.csv
+*.txt.bak
+*.bak
+.DS_Store
+Thumbs.db
