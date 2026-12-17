@@ -535,9 +535,13 @@ def split_name(stem):
 
 
 def build_vocab(pairs):
-    """统计每个片段搭配过的"另一半"数量：歌手通常搭配多首歌，歌名搭配的歌手很少。"""
+    """统计每个片段搭配过的"另一半"数量：歌手通常搭配多首歌，歌名搭配的歌手很少。
+
+    片段先去前导序号再统计，使「583降央卓玛 / 584降央卓玛」归并为同一歌手。
+    """
     partners = defaultdict(set)
     for _, a, b in pairs:
+        a, b = strip_serial_for_lookup(a), strip_serial_for_lookup(b)
         partners[a].add(b)
         partners[b].add(a)
     return {k: len(v) for k, v in partners.items()}
@@ -652,7 +656,11 @@ def detect_junk_artists(cache):
 
 
 def build_artist_lexicon(cache, pairs, vocab, junk):
-    """全局已知歌手词典：来自可信标签 + 与标签互相印证的文件名片段 + 高频搭配片段。"""
+    """全局已知歌手词典：来自可信标签 + 与标签互相印证的文件名片段 + 高频搭配片段。
+
+    返回 set，兼容原有 is_known_artist / strip_artist_num_prefix 的用法。
+    带权重的版本另见 ARTIST_LEXICON_WEIGHT。
+    """
     lex = set()
     for p, t in cache.items():
         a = t.get('artist', '')
@@ -662,12 +670,35 @@ def build_artist_lexicon(cache, pairs, vocab, junk):
     for p, a, b in pairs:
         ta = cache.get(p, {}).get('artist', '')
         if ta and ta not in junk and _artist_in_name(ta, a):
-            lex.add(a.lower())
+            lex.add(strip_serial_for_lookup(a).lower())
             lex.add(main_artist(clean(a, '未知歌手')).lower())
     for name, score in vocab.items():
         if score >= 4 and len(name) <= 30:
             lex.add(name.lower())
     return lex
+
+
+def build_artist_weights(cache, pairs, junk):
+    """全库歌手权重：片段作为歌手侧出现的次数（含序号变体归一化）。
+
+    用于正反序判定的强信号——同一歌手在多首歌里反复出现，权重高；
+    歌名通常只出现一次，权重低。返回 {归一化小写名: 出现次数}。
+    """
+    w = Counter()
+    for p, t in cache.items():
+        a = t.get('artist', '')
+        if a and a not in junk:
+            w[strip_serial_for_lookup(clean(a, '未知歌手')).lower()] += 3
+    # 目录内反复出现的一侧：同一目录里作为某片段反复配对的片段，是歌手
+    by_dir = defaultdict(Counter)
+    for p, a, b in pairs:
+        by_dir[os.path.dirname(p)][a] += 1
+        by_dir[os.path.dirname(p)][b] += 1
+    for d, cnt in by_dir.items():
+        for name, n in cnt.items():
+            if n >= 2:
+                w[strip_serial_for_lookup(name).lower()] += n
+    return w
 
 
 def build_album_votes(cache, junk):
@@ -680,13 +711,53 @@ def build_album_votes(cache, junk):
     return {k: v.most_common(1)[0][0] for k, v in votes.items() if k and v}
 
 
+def strip_serial_for_lookup(s):
+    """查询歌手词典前去掉前导榜单/音轨序号：583降央卓玛 -> 降央卓玛。
+
+    比 strip_artist_num_prefix 更宽松（那函数要求命中词典或中文+分隔符），
+    这里只做无损的序号剥离供查词典用，不改动实际输出的字段。
+    保护 NUM_ARTIST_WHITELIST 里的真实数字艺人名。
+    """
+    s = str(s or '').strip()
+    if not s or s.lower() in NUM_ARTIST_WHITELIST:
+        return s
+    m = NUM_SERIAL_RE.match(s)
+    if not m:
+        return s
+    digits, sep, rest = m.group(1), m.group(2), m.group(3).strip()
+    if not rest or rest[0].isdigit():
+        return s
+    # rest 需像人名：中文开头（如 降央卓玛）、带分隔符（016.LKer）、或纯英文姓名。
+    # 排除「3D环绕」「24kGoldn」这类字母+中文/数字的格式词与真名。
+    if sep or LATIN_NAME_RE.fullmatch(rest):
+        return rest
+    if re.match(r'^[\u4e00-\u9fff\u3400-\u4dbf]', rest):  # 以中文开头
+        return rest
+    return s
+
+
 def is_known_artist(s, lex):
     s = s.lower().strip()
     if not s:
         return False
-    if s in lex:
+    key = strip_serial_for_lookup(s).lower()
+    if key in lex:
         return True
-    return any(x.strip() in lex for x in re.split(r'[,，、&;/]', s) if x.strip())
+    # 多人名：任一片段（同样去序号）命中即可
+    for x in re.split(r'[,，、&;/]', key):
+        x = x.strip()
+        if x and (x in lex or strip_serial_for_lookup(x).lower() in lex):
+            return True
+    return False
+
+
+def artist_weight(s, weights):
+    """取片段（去序号）在全库的歌手权重；多人名取最大片段权重。"""
+    key = strip_serial_for_lookup(s).lower()
+    if not key:
+        return 0
+    parts = [x.strip() for x in re.split(r'[,，、&;/]', key) if x.strip()]
+    return max([weights.get(p, 0) for p in parts] or [weights.get(key, 0)])
 
 
 def looks_artist_list(s):
@@ -779,6 +850,7 @@ def scan_files(root, exclude_abs):
 def make_plan(files, root, out_root, album_source, ctx):
     vocab, pair_map, cache = ctx['vocab'], ctx['pairs'], ctx['cache']
     junk, lex = ctx['junk'], ctx['lex']
+    artist_weights = ctx.get('artist_weights', {})
     album_votes, dir_order = ctx['album_votes'], ctx['dir_order']
 
     rows = []
@@ -804,24 +876,36 @@ def make_plan(files, root, out_root, album_source, ctx):
         # 1) 文件名解析（多重信号判定「歌手 - 歌名」还是「歌名 - 歌手」）
         if not dts and src in pair_map:
             left, right = pair_map[src]
+            # 查词典/算权重前先剥前导序号（583降央卓玛 -> 降央卓玛），
+            # 避免「序号紧贴歌手名」时查不到导致正反序判反。
             kl, kr = is_known_artist(left, lex), is_known_artist(right, lex)
             ll, lr = looks_artist_list(left), looks_artist_list(right)
-            sl, sr = vocab.get(left, 0), vocab.get(right, 0)
+            sl = vocab.get(strip_serial_for_lookup(left).lower(), 0)
+            sr = vocab.get(strip_serial_for_lookup(right).lower(), 0)
+            wl, wr = artist_weight(left, artist_weights), artist_weight(right, artist_weights)
             order = dir_order.get(os.path.dirname(src), '')
+            # 权重需拉开明显差距才作为强信号，避免误伤两边都常见的情况
+            wdiff = wr - wl
             if kl and not kr:
                 artist, title, source = left, right, '文件名(正序·词典)'
             elif kr and not kl:
                 artist, title, source = right, left, '文件名(反序·词典)'
+            elif wdiff >= 3:
+                artist, title, source = right, left, '文件名(反序·歌手权重)'
+            elif wdiff <= -3:
+                artist, title, source = left, right, '文件名(正序·歌手权重)'
             elif lr and not ll:
                 artist, title, source = right, left, '文件名(反序·多人名)'
             elif ll and not lr:
                 artist, title, source = left, right, '文件名(正序·多人名)'
+            elif sr > sl + 1 and sr >= 3:
+                artist, title, source = right, left, '文件名(反序·搭配统计)'
+            elif sl > sr + 1 and sl >= 3:
+                artist, title, source = left, right, '文件名(正序·搭配统计)'
             elif artist_likelihood(right, lex) - artist_likelihood(left, lex) >= 2:
                 artist, title, source = right, left, '文件名(反序·相似度)'
             elif artist_likelihood(left, lex) - artist_likelihood(right, lex) >= 2:
                 artist, title, source = left, right, '文件名(正序·相似度)'
-            elif sr > sl + 1 and sr >= 3:
-                artist, title, source = right, left, '文件名(反序·搭配统计)'
             elif order == 'reverse':
                 artist, title, source = right, left, '文件名(反序·目录倾向)'
             else:
@@ -1174,6 +1258,7 @@ def main():
             'vocab': vocab,
             'junk': junk,
             'lex': build_artist_lexicon(cache, pairs, vocab, junk),
+            'artist_weights': build_artist_weights(cache, pairs, junk),
             'album_votes': build_album_votes(cache, junk),
             'dir_order': build_dir_order(pairs),
         }
