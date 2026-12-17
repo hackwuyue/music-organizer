@@ -41,7 +41,7 @@ except ImportError:
 
 AUDIO_EXTS = {
     '.mp3', '.flac', '.wav', '.m4a', '.aac', '.ape', '.wma', '.ogg',
-    '.aif', '.aiff', '.alac', '.mp2', '.opus',
+    '.aif', '.aiff', '.alac', '.mp2', '.opus', '.dts',
 }
 
 # 扫描时跳过的目录（小写比较），避免系统/回收站/程序目录
@@ -584,6 +584,32 @@ def rebuild_from_source(src):
             clean(clean_text_field('歌名', title), '未知歌名'))
 
 
+# DTS 合集的结构：目录名「DTS-CD-编号：歌手《专辑》」，文件名「音轨号 + 歌名」。
+# 与常规「歌手 - 歌名」不同，需要专门解析，否则会全部落到「未知歌手」。
+DTS_DIR_RE = re.compile(r'^DTS-CD-\d+\s*[：:]\s*(.+?)\s*《(.+?)》\s*$', re.I)
+# 音轨号：01 / 01. / 01． / 01、 / 01， / 01- / O9．（字母 O 误写成 0）
+DTS_TRACK_RE = re.compile(
+    r'^\s*(?:\d{1,3}|O\d{1,2})\s*[.．、，,、\-－_) ]\s*', re.I)
+
+
+def parse_dts_source(src):
+    """解析 DTS 合集路径，返回 (歌手, 专辑, 歌名) 或 None（非 DTS 结构）。
+
+    目录名提供歌手与专辑，文件名去掉音轨号后即歌名。
+    """
+    parent = os.path.basename(os.path.dirname(src))
+    m = DTS_DIR_RE.match(parent.strip())
+    if not m:
+        return None
+    artist, album = m.group(1).strip(), m.group(2).strip()
+    stem = os.path.splitext(os.path.basename(src))[0]
+    title = DTS_TRACK_RE.sub('', stem).strip()
+    title = title or stem
+    return (clean(clean_text_field('歌手', main_artist(artist)), '未知歌手'),
+            clean(clean_text_field('专辑', album), '未知专辑', 70),
+            clean(clean_text_field('歌名', title), '未知歌名'))
+
+
 def collect_tags(files):
     cache = {}
     for i, p in enumerate(files, 1):
@@ -770,8 +796,13 @@ def make_plan(files, root, out_root, album_source, ctx):
 
         artist, title, album, source = '', '', '', ''
 
+        # 0) DTS 合集专用解析（目录名「歌手《专辑》」+ 文件名「音轨号 歌名」）
+        dts = parse_dts_source(src) if ext == '.dts' else None
+        if dts:
+            artist, album, title, source = dts[0], dts[1], dts[2], 'DTS目录解析'
+
         # 1) 文件名解析（多重信号判定「歌手 - 歌名」还是「歌名 - 歌手」）
-        if src in pair_map:
+        if not dts and src in pair_map:
             left, right = pair_map[src]
             kl, kr = is_known_artist(left, lex), is_known_artist(right, lex)
             ll, lr = looks_artist_list(left), looks_artist_list(right)
@@ -796,46 +827,50 @@ def make_plan(files, root, out_root, album_source, ctx):
             else:
                 artist, title, source = left, right, '文件名(正序)'
 
-        # 2) 标签优先覆盖（广告型 artist 已在上面剔除）
+        # 2) 标签优先覆盖（广告型 artist 已在上面剔除；DTS 不走标签）
         tag_artist, tag_title = tags.get('artist', ''), tags.get('title', '')
-        if tag_artist and tag_title:
-            artist, title, source = tag_artist, tag_title, '音频标签'
-        elif tag_artist and not artist:
-            artist, source = tag_artist, '音频标签+文件名'
-        elif tag_title and not title:
-            title = tag_title
-            source = '音频标签+文件名' if source else '音频标签'
+        if not dts:
+            if tag_artist and tag_title:
+                artist, title, source = tag_artist, tag_title, '音频标签'
+            elif tag_artist and not artist:
+                artist, source = tag_artist, '音频标签+文件名'
+            elif tag_title and not title:
+                title = tag_title
+                source = '音频标签+文件名' if source else '音频标签'
 
-        # 3) 目录名推断
-        dir_artist, dir_album = infer_album_and_artist(rel_parts, top, vocab, artist)
-        if not artist and dir_artist:
-            artist = dir_artist
-            source = (source + '+目录') if source else '目录名'
-        if not title:
-            title = stem
-            source = (source + '+原名') if source else '原文件名'
+        # 3) 目录名推断（DTS 已由专用解析提供歌手/专辑/歌名，跳过）
+        dir_artist, dir_album = ('', '') if dts else infer_album_and_artist(
+            rel_parts, top, vocab, artist)
+        if not dts:
+            if not artist and dir_artist:
+                artist = dir_artist
+                source = (source + '+目录') if source else '目录名'
+            if not title:
+                title = stem
+                source = (source + '+原名') if source else '原文件名'
 
         artist = clean(clean_text_field('歌手', main_artist(clean(artist, '未知歌手'))), '未知歌手')
         title = clean(clean_text_field('歌名', title), '未知歌名')
 
         # 3.5) 专辑名 -> 歌手 投票兜底（适用于只有歌名、无任何歌手信息的文件）
-        if artist == '未知歌手':
+        if not dts and artist == '未知歌手':
             guess = album_votes.get(clean(
                 tags.get('album', '') or dir_album or top, '', 70).lower())
             if guess:
                 artist, source = clean(guess, '未知歌手'), (source + '+专辑投票')
 
-        # 4) 专辑来源
-        if album_source == 'tag':
-            album = tags.get('album', '') or '未知专辑'
-        elif album_source == 'dir':
-            album = dir_album or (rel_parts[-2] if len(rel_parts) >= 2 else top)
-        elif album_source == 'collection':
-            album = top
-        elif album_source == 'unknown':
-            album = '未知专辑'
-        else:  # auto
-            album = tags.get('album', '') or dir_album or top or '未知专辑'
+        # 4) 专辑来源（DTS 的专辑已在专用解析中从《》取得，不受 --album-source 影响）
+        if not dts:
+            if album_source == 'tag':
+                album = tags.get('album', '') or '未知专辑'
+            elif album_source == 'dir':
+                album = dir_album or (rel_parts[-2] if len(rel_parts) >= 2 else top)
+            elif album_source == 'collection':
+                album = top
+            elif album_source == 'unknown':
+                album = '未知专辑'
+            else:  # auto
+                album = tags.get('album', '') or dir_album or top or '未知专辑'
         album = clean(clean_text_field('专辑', album), '未知专辑', maxlen=70)
 
         # 5) Windows 路径长度保护
